@@ -38,7 +38,7 @@ local function move_split(dir)
   local drow = (dir == "up") and -1 or (dir == "down") and 1 or 0
   local best, bestd
   for _, w in ipairs(wins) do
-    if w ~= cur then
+    if w ~= cur and vim.api.nvim_win_get_config(w).relative == "" then
       local p = vim.api.nvim_win_get_position(w)
       local dc, dr = p[2] - col, p[1] - row
       local aligned
