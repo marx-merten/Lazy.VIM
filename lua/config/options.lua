@@ -9,3 +9,4 @@ vim.g.root_spec = { "lsp", { ".nvimroot", ".nvimproject" }, { ".git", "lua" }, "
 -- which is annoying on vim.tmux.navigation
 vim.opt.shell = "zsh"
 vim.opt.clipboard = "unnamedplus"
+require("config.clipboard")
