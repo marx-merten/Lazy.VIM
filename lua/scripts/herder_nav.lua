@@ -1,13 +1,15 @@
 -- vim-herdr-navigation — Neovim side
 --
--- Seamless <C-h/j/k/l> navigation between Neovim splits and the
--- surrounding multiplexer's panes. Inside herdr, at a split edge the
--- key is handed to herdr's navigate binary (same smart-focus as the
--- non-Vim path). Inside Rex, the pane runs a socket named after the
--- block, the Rex side asks it over RPC whether the move happened, and
--- this file's own maps cover the rare cases where Rex forwards the
--- key instead (blocked nvim, no socket, nested nvim). Outside both it
--- falls back to tmux (if any) or plain wincmd.
+-- Seamless <C-h/j/k/l> and <C-Left/Down/Up/Right> navigation between
+-- Neovim splits and the surrounding multiplexer's panes. Inside herdr,
+-- at a split edge the key is handed to herdr's navigate binary (same
+-- smart-focus as the non-Vim path). Inside Rex, local panes run a socket
+-- named after the block so Rex's vim_nav asks Neovim over RPC; on remote
+-- Rex sessions (and nested/fallback local panes), Rex forwards the key
+-- into Neovim and at a split edge this file asks the pane's Rex server
+-- directly to focus the neighbouring pane or cross tabs/sessions on the
+-- attached Rex app client. Outside both it falls back to tmux (if any)
+-- or plain wincmd.
 --
 -- Load it so it wins over other <C-h/j/k/l> mappings (e.g.
 -- vim-tmux-navigator): drop it in your config's after/plugin dir
@@ -69,15 +71,189 @@ local function herdr_edge(dir)
                   "vim-herdr-navigation." .. dir .. "-edge" })
 end
 
--- Rex: hand the edge back to the vim_nav action over the CLI. From
--- nvim (a CLI client) it moves panes within the tab server-side;
--- crossing tabs needs the app's context, which a CLI call doesn't
--- have — the documented limit of this fallback path.
+-- Rex: at a split edge, ask the pane's Rex server directly to focus the
+-- neighbouring pane (same tiled geometry rules as vim_nav), or at the
+-- outer window edge cross tabs (left/right, landing on the target tab's
+-- edge pane) / sessions (up/down) via `client.perform` on the attached
+-- Rex app client. Self-contained so remote Linux/Mac Rex servers need
+-- zero ~/.config/rex plugins installed.
+local REX_EDGE_SCRIPT = [[
+local dir = %q
+local bid = os.getenv("REX_BLOCK")
+if not bid or bid == "" then return end
+
+local r = rex.call("target.resolve", {
+  context = { block_id = bid },
+  kinds = { "block" },
+  queries = { bid },
+})
+local target = r and r.results and r.results[1] and r.results[1].target
+local sid = (target and target.session_id) or os.getenv("REX_SESSION")
+if not sid or sid == "" then return end
+
+pcall(rex.call, "session.attach", { session_id = sid })
+local view = rex.session.view({ session_id = sid })
+if not view then return end
+
+local win, focus
+for _, w in ipairs(view.windows or {}) do
+  if w.window_id == view.active_window_id then
+    win, focus = w, w.focused_block_id
+    break
+  end
+end
+if not win or not focus then return end
+
+if win.zoomed_block_id then
+  pcall(rex.call, "session.focus_direction", {
+    session_id = sid,
+    direction = dir,
+    wrap = false,
+  })
+  return
+end
+
+local function leaves(w)
+  local out = {}
+  for _, layer in ipairs(w.layers or {}) do
+    if layer.kind == "tiled" then
+      local function walk(node)
+        if not node then return end
+        if node.split then
+          walk(node.split.before)
+          walk(node.split.after)
+        elseif node.block_id and node.rect then
+          out[#out + 1] = {
+            id = node.block_id,
+            x = node.rect[1],
+            y = node.rect[2],
+            w = node.rect[3],
+            h = node.rect[4],
+          }
+        end
+      end
+      walk(layer.layout)
+    end
+  end
+  return out
+end
+
+local blocks = leaves(win)
+local cur
+for _, b in ipairs(blocks) do
+  if b.id == focus then
+    cur = b
+    break
+  end
+end
+-- Focus is in a floating popup layer: don't cross out of it.
+if not cur then return end
+
+local function cx(b) return b.x + b.w / 2 end
+local function cy(b) return b.y + b.h / 2 end
+
+local horiz = (dir == "left" or dir == "right")
+local best, best_score
+local px, py = cx(cur), cy(cur)
+for _, b in ipairs(blocks) do
+  if b.id ~= focus then
+    local dist, aligned, off
+    if horiz then
+      dist = (dir == "right") and (b.x - (cur.x + cur.w)) or (cur.x - (b.x + b.w))
+      aligned = (b.y < cur.y + cur.h) and (b.y + b.h > cur.y)
+      off = cy(b) - py
+    else
+      dist = (dir == "down") and (b.y - (cur.y + cur.h)) or (cur.y - (b.y + b.h))
+      aligned = (b.x < cur.x + cur.w) and (b.x + b.w > cur.x)
+      off = cx(b) - px
+    end
+    if dist > -0.001 and aligned then
+      local d = (dist < 0) and 0 or dist
+      local score = math.abs(off) * 1000 + d
+      if not best_score or score < best_score then
+        best, best_score = b, score
+      end
+    end
+  end
+end
+
+if best then
+  pcall(rex.call, "session.focus_block", { session_id = sid, block_id = best.id })
+  return
+end
+
+-- At the outer window edge: cross tabs (left/right) or sessions (up/down)
+-- via the attached Rex app client.
+local app_cid
+local ok_c, cs = pcall(rex.session.list_clients, { session_id = sid })
+if ok_c and cs and cs.clients then
+  for _, c in ipairs(cs.clients) do
+    if c.info and c.info.kind == "app" then
+      app_cid = c.client_id
+      break
+    end
+  end
+end
+
+if horiz then
+  local wins = view.windows or {}
+  local idx
+  for i, w in ipairs(wins) do
+    if w.window_id == win.window_id then
+      idx = i
+      break
+    end
+  end
+  if idx and #wins > 1 then
+    local ni = (dir == "right") and (idx + 1) or (idx - 1)
+    if ni > #wins then ni = 1 elseif ni < 1 then ni = #wins end
+    local tw = wins[ni]
+    local side = (dir == "right") and "left" or "right"
+    local land
+    for _, b in ipairs(leaves(tw)) do
+      local pos = (side == "left") and b.x or (b.x + b.w)
+      local off = math.abs(cy(b) - py)
+      if not land then
+        land = { pos = pos, off = off, id = b.id }
+      else
+        local better = (side == "left") and (pos < land.pos - 0.001) or (pos > land.pos + 0.001)
+        local same = math.abs(pos - land.pos) <= 0.001
+        if better or (same and off < land.off) then
+          land = { pos = pos, off = off, id = b.id }
+        end
+      end
+    end
+    if land then
+      pcall(rex.call, "session.focus_block", { session_id = sid, block_id = land.id })
+    else
+      pcall(rex.call, "session.focus_window", { session_id = sid, window_id = tw.window_id })
+    end
+    if app_cid then
+      pcall(rex.call, "client.perform", {
+        client_id = app_cid,
+        session_id = sid,
+        action = (dir == "right") and "client.tab.next" or "client.tab.previous",
+      })
+    end
+  end
+elseif app_cid then
+  pcall(rex.call, "client.perform", {
+    client_id = app_cid,
+    session_id = sid,
+    action = (dir == "down") and "session.next" or "session.previous",
+  })
+end
+]]
+
 local function rex_edge(dir)
   local rexbin = vim.env.REX_BIN_DIR
   if rexbin == nil or rexbin == "" then rexbin = "rex" else rexbin = rexbin .. "/rex" end
-  vim.fn.system({ rexbin, "do", "-s", vim.env.REX_SESSION,
-                  "vim_nav", "direction=" .. dir, "no_forward=1" })
+  local cmd = { rexbin, "do", "-e", string.format(REX_EDGE_SCRIPT, dir) }
+  if vim.system then
+    vim.system(cmd)
+  else
+    vim.fn.system(cmd)
+  end
 end
 
 local in_rex = vim.env.REX_BLOCK and vim.env.REX_BLOCK ~= ""
@@ -144,3 +320,8 @@ map("<C-h>", "left", "Navigate left (vim/multiplexer)")
 map("<C-j>", "down", "Navigate down (vim/multiplexer)")
 map("<C-k>", "up", "Navigate up (vim/multiplexer)")
 map("<C-l>", "right", "Navigate right (vim/multiplexer)")
+
+map("<C-Left>", "left", "Navigate left (vim/multiplexer)")
+map("<C-Down>", "down", "Navigate down (vim/multiplexer)")
+map("<C-Up>", "up", "Navigate up (vim/multiplexer)")
+map("<C-Right>", "right", "Navigate right (vim/multiplexer)")
